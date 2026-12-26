@@ -256,8 +256,10 @@ fn run(options: Options) -> Result<bool, String> {
     println!("Local exercises: {}", progress_bar(completed, total));
 
     if let Some(track_total) = options.track_total {
-        println!("Full track:      {}", progress_bar(completed, track_total));
+        println!("All Exercises:   {}", progress_bar(completed, track_total));
         println!("Exercises not present locally: {}", track_total - total);
+    } else {
+        println!("All Exercises:   Not configured (set TRACK_TOTAL in CI or use --track-total N)");
     }
 
     println!("Completed exercises:   {completed}");

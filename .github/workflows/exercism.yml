@@ -11,23 +11,36 @@ permissions:
 jobs:
   exercism-tests:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: never
+      TRACK_TOTAL: ${{ vars.TRACK_TOTAL }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
 
-      - name: Build test runner
-        run: rustc --edition=2021 test_all.rs -o test_all
+      - name: Test the test runner
+        run: |
+          rustc --edition=2021 --test test_all.rs -o test_runner_unit_tests
+          ./test_runner_unit_tests
 
-      - name: Run Exercism tests
+      - name: Build and run Exercism tests
+        shell: bash
         run: |
           set -o pipefail
-          ./test_all 2>&1 | tee test-results.txt
+          rustc --edition=2021 test_all.rs -o test_all
+          if [ -n "$TRACK_TOTAL" ]; then
+            ./test_all --track-total "$TRACK_TOTAL" 2>&1 | tee test-results.txt
+          else
+            ./test_all 2>&1 | tee test-results.txt
+          fi
 
       - name: Upload test report
         if: always()
@@ -36,3 +49,115 @@ jobs:
           name: exercism-test-results
           path: test-results.txt
           retention-days: 7
+          if-no-files-found: warn
+
+  update-readme:
+    name: Update README progress
+    needs: exercism-tests
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Download test report
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: exercism-test-results
+          path: .ci-report
+
+      - name: Update README status and results
+        env:
+          TEST_JOB_RESULT: ${{ needs.exercism-tests.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Do not overwrite results from a newer commit.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "Main has changed since these tests began. Skipping stale results."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+
+          readme = Path("README.md")
+          text = readme.read_text(encoding="utf-8") if readme.exists() else ""
+          report = Path(".ci-report/test-results.txt")
+          marker = "==================== SUMMARY ===================="
+          summary = ""
+
+          if report.is_file():
+              output = report.read_text(encoding="utf-8", errors="replace")
+              _, found, tail = output.rpartition(marker)
+              if found:
+                  summary = (marker + tail).strip()
+
+          if not summary:
+              result = os.environ.get("TEST_JOB_RESULT", "unknown")
+              summary = (
+                  f"Test job: {result}\n"
+                  "No exercise summary was produced. See the workflow logs."
+              )
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          server = os.environ["GITHUB_SERVER_URL"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          workflow = f"{server}/{repo}/actions/workflows/exercism.yml"
+          badge = f"{workflow}/badge.svg?branch=main"
+          run_url = f"{server}/{repo}/actions/runs/{run_id}"
+
+          start = "<!-- EXERCISM_PROGRESS_START -->"
+          end = "<!-- EXERCISM_PROGRESS_END -->"
+          # Use a fence longer than any backtick sequence in the summary.
+          fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", summary)), default=0))
+          block = "\n".join([
+              start,
+              "## Exercism Test Status",
+              "",
+              f"[![Exercism Rust Tests]({badge})]({workflow})",
+              "",
+              "### Latest Test Results",
+              "",
+              fence + "text",
+              summary,
+              fence,
+              "",
+              f"[View full test run]({run_url})",
+              end,
+          ])
+
+          # Preserve all content outside the marked section.
+          if start in text or end in text:
+              if text.count(start) != 1 or text.count(end) != 1 or text.index(start) > text.index(end):
+                  raise SystemExit("README has invalid or duplicate progress markers.")
+              pattern = re.escape(start) + r".*?" + re.escape(end)
+              text = re.sub(pattern, lambda _: block, text, count=1, flags=re.S)
+          else:
+              text = text.rstrip()
+              text = (text + "\n\n" if text else "") + block
+
+          readme.write_text(text.rstrip() + "\n", encoding="utf-8")
+          PY
+
+          if git diff --quiet -- README.md && git ls-files --error-unmatch README.md >/dev/null 2>&1; then
+            echo "README already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Update Exercism test progress"
+          git push origin HEAD:main
+

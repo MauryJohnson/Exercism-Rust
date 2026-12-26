@@ -1,0 +1,38 @@
+name: Exercism Rust Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exercism-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build test runner
+        run: rustc --edition=2021 test_all.rs -o test_all
+
+      - name: Run Exercism tests
+        run: |
+          set -o pipefail
+          ./test_all 2>&1 | tee test-results.txt
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: exercism-test-results
+          path: test-results.txt
+          retention-days: 7
